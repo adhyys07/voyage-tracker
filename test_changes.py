@@ -159,7 +159,7 @@ def build_scenario(live: list[dict], home: str):
 
 def make_cfg(webhook: str, state_dir: Path) -> dict:
     cfg = vt.config()
-    cfg.update(webhook=webhook, state_dir=state_dir, alert_changes=True)
+    cfg.update(webhook=webhook, state_dir=state_dir, alert_changes=True, sale_reminder_hours=0)
     return cfg
 
 
@@ -175,7 +175,6 @@ def message_text(payload: dict) -> str:
 
 
 def check(live: list[dict], base_cfg: dict) -> int:
-    """Run the scenario against a fake Slack and verify every feature."""
     results: list[tuple[str, bool, str]] = []
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -241,6 +240,51 @@ def check(live: list[dict], base_cfg: dict) -> int:
         vt.run(cfg_quiet, dry_run=False)
         only_new = posts and all(p["text"].startswith(("New in", "Back in")) for p in posts)
         results.append(("ALERT_CHANGES=false: only new items posted", bool(only_new), ""))
+
+        now = vt.datetime.now(vt.timezone.utc)
+        iso = lambda hours: (now + vt.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        items = copy.deepcopy(after)
+        soon, later, fresh = items[0], items[1], items[2]
+        soon["sale"] = {"percent_off": 30, "ends_at": iso(5)}
+        later["sale"] = {"percent_off": 30, "ends_at": iso(72)}
+        fresh["sale"] = {"percent_off": 30, "ends_at": iso(5)}
+        snapshot = {str(i["id"]): copy.deepcopy(i) for i in items}
+        snapshot[str(fresh["id"])]["sale"] = None
+        vt.save_state(state_dir, snapshot, set(snapshot))
+        vt.fetch_items = lambda key: copy.deepcopy(items)
+        cfg_remind = dict(cfg, sale_reminder_hours=24)
+        posts.clear()
+        vt.run(cfg_remind, dry_run=False)
+        reminders = [message_text(p) for p in posts if "Voyage sales ending soon" in p["text"]]
+        reminder_text = "\n".join(reminders)
+        results.append(("Sale reminder: posted for a sale ending within 24h",
+                        len(reminders) == 1 and vt.item_url(soon) + "|" in reminder_text,
+                        f"{len(reminders)} reminder messages"))
+        results.append(("Sale reminder: not posted for a sale ending in 3 days",
+                        vt.item_url(later) + "|" not in reminder_text, ""))
+        results.append(("Sale reminder: not posted when 'Sale started' already shows the end",
+                        vt.item_url(fresh) + "|" not in reminder_text, ""))
+        posts.clear()
+        vt.run(cfg_remind, dry_run=False)
+        again = [p for p in posts if "Voyage sales ending soon" in p["text"]]
+        results.append(("Sale reminder: sent only once", not again, f"{len(again)} repeat reminders"))
+
+        cfg_health = dict(cfg, alert_after_failures=3)
+        posts.clear()
+        for _ in range(2):
+            vt.record_health(cfg_health, False, "Voyage API returned HTTP 503")
+        quiet_before_threshold = not posts
+        vt.record_health(cfg_health, False, "Voyage API returned HTTP 503")
+        alert_posted = len(posts) == 1 and "failed 3 runs in a row" in message_text(posts[0])
+        vt.record_health(cfg_health, False, "Voyage API returned HTTP 503")
+        alerted_once = len(posts) == 1
+        vt.record_health(cfg_health, True)
+        recovered = len(posts) == 2 and "working again" in message_text(posts[1])
+        vt.record_health(cfg_health, True)
+        results.append(("Health: no alert before the threshold", quiet_before_threshold, ""))
+        results.append(("Health: alert after 3 failed runs", alert_posted, f"{len(posts)} posts"))
+        results.append(("Health: alert sent only once per outage", alerted_once, ""))
+        results.append(("Health: recovery notice, then quiet", recovered and len(posts) == 2, f"{len(posts)} posts"))
 
     width = max(len(f) for f, _, _ in results)
     passed = sum(ok for _, ok, _ in results)

@@ -9,7 +9,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -70,6 +70,17 @@ def env_flag(name: str, default: bool) -> bool:
         return default
     return value in ("1", "true", "yes", "on")
 
+
+def env_number(name: str, default: float) -> float:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        return default
+    try:
+        return float(value)
+    except ValueError:
+        sys.exit(f"{name} must be a number, not {value!r}")
+
+
 def parse_ping(value: str) -> str:
     value = value.strip()
     low = value.lower().lstrip("@")
@@ -95,7 +106,10 @@ def config() -> dict:
         "region": os.environ.get("REGION", "south_asia").strip(),
         "state_dir": Path(os.environ.get("STATE_DIR", HERE / "state")),
         "alert_changes": env_flag("ALERT_CHANGES", True),
-        "ping": parse_ping(os.environ.get("PING", "channel")), 
+        "ping": parse_ping(os.environ.get("PING", "channel")),
+        "admin_ping": parse_ping(os.environ.get("ADMIN_PING", "none")),
+        "alert_after_failures": int(env_number("ALERT_AFTER_FAILURES", 3)),
+        "sale_reminder_hours": env_number("SALE_REMINDER_HOURS", 24),
     }
     if cfg["region"] not in REGION_NAMES:
         sys.exit(f"REGION must be one of: {', '.join(REGION_NAMES)}")
@@ -154,15 +168,24 @@ def post_slack(webhook: str, payload: dict) -> None:
                 continue
             raise RuntimeError(f"Could not reach Slack: {e}") from None
 
-def slack_date(value) -> str | None:
+def parse_time(value) -> datetime | None:
     if not isinstance(value, str):
         return None
     try:
         dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
     except ValueError:
         return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def utc_now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def slack_date(value) -> str | None:
+    dt = parse_time(value)
+    if dt is None:
+        return None
     fallback = dt.astimezone(timezone.utc).strftime("%d %b %Y, %H:%M UTC")
     return f"<!date^{int(dt.timestamp())}^{{date_short_pretty}} at {{time}}|{fallback}>"
 
@@ -173,17 +196,27 @@ def load_state(state_dir: Path) -> dict | None:
     return json.loads(path.read_text())
 
 
+def read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}-", suffix=".json")
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, path)
+
+
 def save_state(state_dir: Path, items: dict[str, dict], seen: set[str]) -> None:
-    state_dir.mkdir(parents=True, exist_ok=True)
-    state = {
-        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    write_json(state_dir / "snapshot.json", {
+        "updated_at": utc_now_iso(),
         "items": items,
         "seen_ids": sorted(seen, key=lambda s: int(s) if s.isdigit() else s),
-    }
-    fd, tmp = tempfile.mkstemp(dir=state_dir, prefix=".snapshot-", suffix=".json")
-    with os.fdopen(fd, "w") as f:
-        json.dump(state, f, indent=1)
-    os.replace(tmp, state_dir / "snapshot.json")
+    })
 
 
 def esc(text) -> str:
@@ -540,6 +573,133 @@ def changes_messages(changed: list[tuple[dict, list[str]]], removed: list[dict],
     return messages
 
 
+def text_message(fallback: str, text: str, header: str | None = None) -> dict:
+    blocks: list[dict] = []
+    if header:
+        blocks.append({"type": "header", "text": {"type": "plain_text", "text": header, "emoji": True}})
+    blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": truncate(text, 2900)}})
+    return {"text": fallback, "blocks": blocks, "unfurl_links": False}
+
+
+def sale_end(sale) -> datetime | None:
+    if not isinstance(sale, dict):
+        return None
+    for k in SALE_END_KEYS:
+        if sale.get(k) not in (None, ""):
+            return parse_time(sale[k])
+    return None
+
+
+def due_sale_reminders(previous: dict[str, dict], current: dict[str, dict], hours: float, now: datetime,
+                       announce_changes: bool) -> tuple[list[tuple[dict, str, datetime]], list[tuple[dict, str, datetime]]]:
+    due, covered = [], []
+    for key, item in current.items():
+        sale = item.get("sale")
+        end = sale_end(sale)
+        if end is None or not timedelta(0) < end - now <= timedelta(hours=hours):
+            continue
+        entry = (item, f"{key}@{int(end.timestamp())}", end)
+        if key in previous and previous[key].get("sale") == sale:
+            due.append(entry)
+        elif key not in previous or announce_changes:
+            covered.append(entry)
+    return due, covered
+
+
+def sale_reminder_message(due: list[tuple[dict, str, datetime]], now: datetime) -> dict:
+    lines = []
+    for item, _, end in due:
+        hours_left = int((end - now).total_seconds() // 3600)
+        left = f"{hours_left}h left" if hours_left >= 1 else "under an hour left"
+        lines.append(f"• {item_link(item)} — {sale_text(item['sale'])} ({left})")
+    count = f"{len(due)} sale{'s' if len(due) != 1 else ''}"
+    return text_message(f"Voyage sales ending soon: {count}", "\n".join(lines), "⏰ Voyage sales ending soon")
+
+
+def send_sale_reminders(cfg: dict, previous: dict[str, dict], current: dict[str, dict], dry_run: bool) -> None:
+    hours = cfg.get("sale_reminder_hours", 0)
+    if hours <= 0:
+        return
+    path = cfg["state_dir"] / "sale_reminders.json"
+    now = datetime.now(timezone.utc)
+    stored = read_json(path, {})
+    reminded = {k: v for k, v in stored.items() if v > now.timestamp()} if isinstance(stored, dict) else {}
+    due, covered = due_sale_reminders(previous, current, hours, now, cfg.get("alert_changes", True))
+    due = [d for d in due if d[1] not in reminded]
+    reminded.update({rkey: end.timestamp() for _, rkey, end in covered})
+    if not due:
+        if not dry_run and reminded != stored:
+            write_json(path, reminded)
+        return
+
+    message = with_ping(sale_reminder_message(due, now), cfg.get("ping", ""))
+    if dry_run:
+        print(json.dumps(message, indent=1, ensure_ascii=False))
+        return
+    if not cfg["webhook"]:
+        return
+    try:
+        post_slack(cfg["webhook"], message)
+    except RuntimeError as e:
+        log(f"Could not post sale reminders, will retry next run: {e}")
+        return
+    log(f"Posted {len(due)} sale reminder{'s' if len(due) != 1 else ''}")
+    reminded.update({rkey: end.timestamp() for _, rkey, end in due})
+    write_json(path, reminded)
+    time.sleep(1.1)
+
+
+def failure_message(health: dict, admin_ping: str) -> dict:
+    n = health["failures"]
+    since = slack_date(health.get("since")) or "an unknown time"
+    error = esc(truncate(health.get("last_error") or "unknown error", 500)).replace("`", "'")
+    text = (f"⚠️ *The Voyage shop tracker has failed {n} runs in a row* (since {since}).\n"
+            f"Last error: `{error}`\n"
+            "Shop updates won't be posted until this is fixed.")
+    return with_ping(text_message(f"Voyage shop tracker has failed {n} runs in a row", text), admin_ping)
+
+
+def recovery_message(health: dict) -> dict:
+    n = health.get("failures", 0)
+    text = (f"✅ *The Voyage shop tracker is working again* after {n} failed run{'s' if n != 1 else ''}. "
+            "Anything that changed while it was down is posted as usual.")
+    return text_message("Voyage shop tracker is working again", text)
+
+
+def record_health(cfg: dict, ok: bool, error: str = "") -> None:
+    path = cfg["state_dir"] / "health.json"
+    health = read_json(path, {})
+    if not isinstance(health, dict):
+        health = {}
+
+    if ok:
+        if not health:
+            return
+        if health.get("alerted") and cfg["webhook"]:
+            try:
+                post_slack(cfg["webhook"], recovery_message(health))
+            except RuntimeError as e:
+                log(f"Could not post the recovery notice, will retry next run: {e}")
+                return
+        path.unlink(missing_ok=True)
+        return
+
+    health = {
+        "failures": int(health.get("failures", 0)) + 1,
+        "since": health.get("since") or utc_now_iso(),
+        "last_error": error,
+        "alerted": bool(health.get("alerted")),
+    }
+    threshold = cfg.get("alert_after_failures", 0)
+    if threshold > 0 and health["failures"] >= threshold and not health["alerted"] and cfg["webhook"]:
+        try:
+            post_slack(cfg["webhook"], failure_message(health, cfg.get("admin_ping", "")))
+            health["alerted"] = True
+        except RuntimeError as e:
+            log(f"Could not post the failure alert: {e}")
+    write_json(path, health)
+
+
 def run(cfg: dict, dry_run: bool) -> int:
     items = fetch_items(cfg["api_key"])
     if not items:
@@ -565,6 +725,8 @@ def run(cfg: dict, dry_run: bool) -> int:
     if len(removed_ids) > max(5, len(previous) // 2):
         log(f"{len(removed_ids)} of {len(previous)} items missing at once; treating as an API glitch")
         return 1
+
+    send_sale_reminders(cfg, previous, current, dry_run)
 
     changed: list[tuple[dict, list[str]]] = []
     if cfg["alert_changes"]:
@@ -657,11 +819,28 @@ def main() -> int:
     args = parser.parse_args()
 
     cfg = config()
+    if args.test:
+        try:
+            return send_test(cfg)
+        except RuntimeError as e:
+            log(f"ERROR: {e}")
+            return 1
+
+    track = not args.dry_run
     try:
-        return send_test(cfg) if args.test else run(cfg, args.dry_run)
+        code = run(cfg, args.dry_run)
     except RuntimeError as e:
         log(f"ERROR: {e}")
+        if track:
+            record_health(cfg, False, str(e))
         return 1
+    except Exception as e:
+        if track:
+            record_health(cfg, False, f"{type(e).__name__}: {e}")
+        raise
+    if track:
+        record_health(cfg, code == 0, "" if code == 0 else "Voyage API returned an incomplete shop list")
+    return code
 
 
 if __name__ == "__main__":
