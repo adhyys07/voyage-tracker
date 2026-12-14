@@ -1,32 +1,3 @@
-#!/usr/bin/env python3
-"""
-Voyage shop tracker.
-
-Polls https://voyage.hackclub.com/api/v1/shop_items and posts to a Slack channel
-(via an incoming webhook) whenever the shop changes:
-
-  * new items (or items coming back) get one message each, with picture and prices
-  * every other change goes into one grouped "shop updates" message per run:
-      - price changes in any region
-      - an item becoming available / unavailable in a region
-      - sold out / back in stock, available / unavailable
-      - sales starting, changing or ending
-      - gem cost, featured status, category, name and picture changes
-      - option values (colours, titles...) selling out, coming back, added, removed
-      - description edits, shown as a word-level diff
-      - items removed from the shop
-
-Run it on a schedule (cron / systemd timer). The very first run only saves a
-snapshot and posts nothing, so the channel isn't flooded with existing items.
-
-Usage:
-  python3 voyage_tracker.py            # normal run
-  python3 voyage_tracker.py --dry-run  # print what would be posted, change nothing
-  python3 voyage_tracker.py --test     # post one sample item to Slack to check the webhook
-
-No dependencies beyond the Python 3.8+ standard library.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -38,6 +9,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -72,10 +44,13 @@ MAX_ITEM_MESSAGES = 15
 
 MAX_CHANGE_SECTIONS = 45
 
+SALE_PERCENT_KEYS = ("percent_off", "discount_percent", "percentage_off", "percent", "discount")
+SALE_PRICE_KEYS = ("coins", "sale_coins", "sale_price", "price")
+SALE_START_KEYS = ("starts_at", "start_at", "starts", "start", "from")
+SALE_END_KEYS = ("ends_at", "end_at", "ends", "end", "until", "expires_at")
+
 
 def load_env(path: Path) -> None:
-    """Minimal .env reader: KEY=value lines, # comments, optional quotes.
-    Real environment variables win over the file."""
     if not path.exists():
         return
     for line in path.read_text().splitlines():
@@ -95,6 +70,22 @@ def env_flag(name: str, default: bool) -> bool:
         return default
     return value in ("1", "true", "yes", "on")
 
+def parse_ping(value: str) -> str:
+    value = value.strip()
+    low = value.lower().lstrip("@")
+    if low in ("", "none", "off", "false", "0", "no"):
+        return ""
+    if low in ("channel", "here", "everyone"):
+        return f"<!{low}>"
+    if value[:1] in ("U", "W") and value.isalnum():
+        return f"<@{value}>"
+    if value[:1] == "S" and value.isalnum():
+        return f"<!subteam^{value}>"
+    if value.startswith("<") and value.endswith(">"):
+        return value  # already in Slack's syntax
+    sys.exit(f"PING must be channel, here, everyone, none, a user ID (U…) or a group ID (S…), not {value!r}")
+
+
 
 def config() -> dict:
     load_env(HERE / ".env")
@@ -104,6 +95,7 @@ def config() -> dict:
         "region": os.environ.get("REGION", "south_asia").strip(),
         "state_dir": Path(os.environ.get("STATE_DIR", HERE / "state")),
         "alert_changes": env_flag("ALERT_CHANGES", True),
+        "ping": parse_ping(os.environ.get("PING", "channel")), 
     }
     if cfg["region"] not in REGION_NAMES:
         sys.exit(f"REGION must be one of: {', '.join(REGION_NAMES)}")
@@ -162,6 +154,17 @@ def post_slack(webhook: str, payload: dict) -> None:
                 continue
             raise RuntimeError(f"Could not reach Slack: {e}") from None
 
+def slack_date(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    fallback = dt.astimezone(timezone.utc).strftime("%d %b %Y, %H:%M UTC")
+    return f"<!date^{int(dt.timestamp())}^{{date_short_pretty}} at {{time}}|{fallback}>"
 
 def load_state(state_dir: Path) -> dict | None:
     path = state_dir / "snapshot.json"
@@ -171,7 +174,6 @@ def load_state(state_dir: Path) -> dict | None:
 
 
 def save_state(state_dir: Path, items: dict[str, dict], seen: set[str]) -> None:
-    """Write atomically so a crash mid-write can't leave a broken snapshot."""
     state_dir.mkdir(parents=True, exist_ok=True)
     state = {
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -185,7 +187,6 @@ def save_state(state_dir: Path, items: dict[str, dict], seen: set[str]) -> None:
 
 
 def esc(text) -> str:
-    """Escape the three characters Slack mrkdwn treats specially."""
     return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
@@ -212,7 +213,6 @@ def region_entry(item: dict, region: str) -> dict | None:
 
 
 def region_price(item: dict, region: str) -> int | None:
-    """Coins in a region, or None when the item can't be bought there."""
     r = region_entry(item, region)
     if not r or not r.get("available") or r.get("coins") is None:
         return None
@@ -228,6 +228,47 @@ def price_text(item: dict, region: str) -> str:
         gems = item["gem_cost"]
         text += f" + {gems} gem{'s' if gems != 1 else ''}"
     return text
+
+def sale_text(sale) -> str:
+    if not isinstance(sale, dict):
+        return esc(sale)
+    parts: list[str] = []
+    used: set[str] = set()
+
+    def first(keys):
+        for k in keys:
+            if sale.get(k) not in (None, ""):
+                used.add(k)
+                return sale[k]
+        return None
+
+    percent = first(SALE_PERCENT_KEYS)
+    if isinstance(percent, (int, float)):
+        # Some APIs send 0.2 for 20%.
+        pct = percent * 100 if 0 < percent < 1 else percent
+        parts.append(f"*{pct:g}% off*")
+    elif percent is not None:
+        parts.append(f"*{esc(percent)} off*")
+
+    price = first(SALE_PRICE_KEYS)
+    if price is not None:
+        parts.append(f"*{esc(price)} coins*" if isinstance(price, (int, float)) else esc(price))
+
+    start = first(SALE_START_KEYS)
+    if start is not None:
+        parts.append(f"starts {slack_date(start) or esc(start)}")
+    end = first(SALE_END_KEYS)
+    if end is not None:
+        parts.append(f"ends {slack_date(end) or esc(end)}")
+
+    for k, v in sale.items():
+        if k in used or v in (None, "", [], {}):
+            continue
+        label = k.replace("_", " ")
+        shown = slack_date(v) or (esc(json.dumps(v)) if isinstance(v, (dict, list)) else esc(v))
+        parts.append(f"{esc(label)}: {shown}")
+
+    return " · ".join(parts) or "on sale"
 
 
 def other_regions_text(item: dict, region: str) -> str:
@@ -285,7 +326,7 @@ def item_message(item: dict, region: str, returning: bool = False, with_image: b
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": truncate(opts, 2900)}})
     if item.get("sale"):
         blocks.append({"type": "context", "elements": [
-            {"type": "mrkdwn", "text": truncate(f"Sale: `{esc(json.dumps(item['sale']))}`", 2900)}]})
+            {"type": "mrkdwn", "text": truncate(f"🏷️ Sale: {sale_text(item['sale'])}", 2900)}]})
     others = other_regions_text(item, region)
     if others:
         blocks.append({"type": "context", "elements": [
@@ -303,18 +344,29 @@ def summary_message(items: list[dict], region: str) -> dict:
     return {"text": truncate(text, 3900), "unfurl_links": False}
 
 
-def send_item(webhook: str, item: dict, region: str, returning: bool) -> None:
+def with_ping(message: dict, ping: str) -> dict:
+    if not ping:
+        return message
+    message = dict(message)
+    message["text"] = f"{ping} {message.get('text', '')}"
+    if "blocks" in message:
+        blocks = list(message["blocks"])
+        if len(blocks) + 1 > 50:  # Slack's per-message block limit
+            blocks = [b for b in blocks if b["type"] != "divider"]
+        message["blocks"] = [{"type": "section", "text": {"type": "mrkdwn", "text": ping}}] + blocks
+    return message
+
+def send_item(webhook: str, item: dict, region: str, returning: bool, ping: str = "") -> None:
     try:
-        post_slack(webhook, item_message(item, region, returning))
+        post_slack(webhook, with_ping(item_message(item, region, returning), ping))
     except RuntimeError as e:
         if "invalid_blocks" in str(e) or "HTTP 400" in str(e):
-            post_slack(webhook, item_message(item, region, returning, with_image=False))
+            post_slack(webhook, with_ping(item_message(item, region, returning, with_image=False), ping))
         else:
             raise
 
 
 def ordered_regions(old: dict, new: dict, home: str) -> list[str]:
-    """Every region either version mentions, home region first, then API order."""
     seen: list[str] = []
     for item in (new, old):
         for r in item.get("regions") or []:
@@ -324,8 +376,6 @@ def ordered_regions(old: dict, new: dict, home: str) -> list[str]:
 
 
 def word_diff(old: str, new: str, context: int = 4) -> str:
-    """A compact word-level diff: ~removed~ words struck out, *added* words in
-    bold, long unchanged stretches shortened to a few words either side."""
     def clean(words: list[str]) -> str:
         return esc(" ".join(words).replace("*", "").replace("~", ""))
 
@@ -385,8 +435,6 @@ def option_changes(old: dict, new: dict) -> list[str]:
 
 
 def item_changes(old: dict, new: dict, home: str) -> list[str]:
-    """Human-readable lines for everything that changed on one item.
-    An empty list means nothing worth announcing changed."""
     lines: list[str] = []
 
     if old.get("name") != new.get("name"):
@@ -425,11 +473,11 @@ def item_changes(old: dict, new: dict, home: str) -> list[str]:
     old_sale, new_sale = old.get("sale"), new.get("sale")
     if old_sale != new_sale:
         if not old_sale:
-            lines.append(f"🏷️ Sale started: `{esc(json.dumps(new_sale))}`")
+            lines.append(f"🏷️ Sale started: {sale_text(new_sale)}")
         elif not new_sale:
-            lines.append("🏷️ Sale ended")
+            lines.append(f"🏷️ Sale ended (was {sale_text(old_sale)})")
         else:
-            lines.append(f"🏷️ Sale changed: `{esc(json.dumps(new_sale))}`")
+            lines.append(f"🏷️ Sale changed: {sale_text(old_sale)} → {sale_text(new_sale)}")(new_sale))}`")
 
     if bool(old.get("featured")) != bool(new.get("featured")):
         lines.append("⭐ Now featured" if new.get("featured") else "⭐ No longer featured")
@@ -452,17 +500,19 @@ def item_changes(old: dict, new: dict, home: str) -> list[str]:
 
     return lines
 
+PING_WORTHY_CHANGES = ("🏷️ Sale started", "🏷️ Sale changed")
 
-def changes_messages(changed: list[tuple[dict, list[str]]], removed: list[dict], home: str) -> list[dict]:
-    """One grouped Slack message (more only if Slack's block limit forces it)."""
-    sections = []
+def changes_messages(changed: list[tuple[dict, list[str]]], removed: list[dict], home: str,
+                     ping: str = "") -> list[dict]:
+    sections: list[tuple[dict, bool]] = []
     for item, lines in changed:
         text = item_link(item) + "\n" + "\n".join(lines)
-        sections.append({"type": "section", "text": {"type": "mrkdwn", "text": truncate(text, 2900)}})
+        important = any(line.startswith(PING_WORTHY_CHANGES) for line in lines)
+        sections.append(({"type": "section", "text": {"type": "mrkdwn", "text": truncate(text, 2900)}}, important))
     for item in removed:
         was = price_text(item, home)
-        sections.append({"type": "section", "text": {"type": "mrkdwn", "text": truncate(
-            f"*{esc(item.get('name', item['id']))}*\n🗑️ Removed from the shop (was {was})", 2900)}})
+        sections.append(({"type": "section", "text": {"type": "mrkdwn", "text": truncate(
+            f"*{esc(item.get('name', item['id']))}*\n🗑️ Removed from the shop (was {was})", 2900)}}, True))
 
     parts = [sections[i:i + MAX_CHANGE_SECTIONS] for i in range(0, len(sections), MAX_CHANGE_SECTIONS)]
     summary_bits = []
@@ -476,14 +526,17 @@ def changes_messages(changed: list[tuple[dict, list[str]]], removed: list[dict],
     for n, part in enumerate(parts, 1):
         title = "🔄 Voyage shop updates" + (f" ({n}/{len(parts)})" if len(parts) > 1 else "")
         blocks = [{"type": "header", "text": {"type": "plain_text", "text": title, "emoji": True}}]
-        for k, section in enumerate(part):
+        for k, (section, _) in enumerate(part):
             if k:
                 blocks.append({"type": "divider"})
             blocks.append(section)
         blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": summary}]})
         if len(blocks) > 50:
             blocks = [b for b in blocks if b["type"] != "divider"]
-        messages.append({"text": f"Voyage shop updates: {summary}", "blocks": blocks, "unfurl_links": False})
+        message = {"text": f"Voyage shop updates: {summary}", "blocks": blocks, "unfurl_links": False}
+        if any(important for _, important in part):
+            message = with_ping(message, ping)
+        messages.append(message)
     return messages
 
 
@@ -530,11 +583,13 @@ def run(cfg: dict, dry_run: bool) -> int:
 
     log(f"{len(new_ids)} new, {len(changed)} changed, {len(removed_ids)} removed")
     new_items = [current[k] for k in new_ids]
+    ping = cfg.get("ping", "")
     change_msgs = changes_messages(changed, removed, region) if (changed or removed) else []
 
     if dry_run:
         for i in new_items:
-            print(json.dumps(item_message(i, region, str(i["id"]) in seen), indent=1, ensure_ascii=False))
+            msg = with_ping(item_message(i, region, str(i["id"]) in seen), ping)
+            print(json.dumps(msg, indent=1, ensure_ascii=False))
         for m in change_msgs:
             print(json.dumps(m, indent=1, ensure_ascii=False))
         return 0
@@ -546,12 +601,12 @@ def run(cfg: dict, dry_run: bool) -> int:
     changes_posted = False
     try:
         for i in new_items[:MAX_ITEM_MESSAGES]:
-            send_item(cfg["webhook"], i, region, returning=str(i["id"]) in seen)
+            send_item(cfg["webhook"], i, region, returning=str(i["id"]) in seen, ping=ping)
             posted_new.add(str(i["id"]))
             time.sleep(1.1)
         rest = new_items[MAX_ITEM_MESSAGES:]
         if rest:
-            post_slack(cfg["webhook"], summary_message(rest, region))
+            post_slack(cfg["webhook"], summary_message(rest, region), ping)
             posted_new |= {str(i["id"]) for i in rest}
             time.sleep(1.1)
         for m in change_msgs:

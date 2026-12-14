@@ -74,15 +74,16 @@ def build_scenario(live: list[dict], home: str):
 
     k = take()
     after[k]["sale"] = {"percent_off": 20, "ends_at": "2026-12-31T23:59:59Z"}
-    expect.append(("Sale started", "🏷️ Sale started"))
+    expect.append(("Sale started", "🏷️ Sale started: *20% off*"))
+    expect.append(("Sale end date shown as a Slack date", "ends <!date^1798761599^"))
     k = take()
     before[k]["sale"] = {"percent_off": 10}
     after[k]["sale"] = {"percent_off": 25}
-    expect.append(("Sale changed", "🏷️ Sale changed"))
+    expect.append(("Sale changed", "🏷️ Sale changed: *10% off* → *25% off*"))
     k = take()
     before[k]["sale"] = {"percent_off": 15}
     after[k]["sale"] = None
-    expect.append(("Sale ended", "🏷️ Sale ended"))
+    expect.append(("Sale ended", "🏷️ Sale ended (was *15% off*)"))
 
     k = take()
     after[k]["in_stock"] = False
@@ -201,6 +202,7 @@ def check(live: list[dict], base_cfg: dict) -> int:
         for feature, needle in expect:
             results.append((feature, needle in text, needle))
 
+        results.append(("No raw JSON in sale lines", '{"percent_off' not in text, "found raw JSON"))
         blocks_ok = all(len(p.get("blocks", [])) <= 50 for p in posts)
         results.append(("Messages within Slack's 50-block limit", blocks_ok, ""))
 
