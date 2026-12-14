@@ -477,7 +477,7 @@ def item_changes(old: dict, new: dict, home: str) -> list[str]:
         elif not new_sale:
             lines.append(f"🏷️ Sale ended (was {sale_text(old_sale)})")
         else:
-            lines.append(f"🏷️ Sale changed: {sale_text(old_sale)} → {sale_text(new_sale)}")(new_sale))}`")
+            lines.append(f"🏷️ Sale changed: {sale_text(old_sale)} → {sale_text(new_sale)}")
 
     if bool(old.get("featured")) != bool(new.get("featured")):
         lines.append("⭐ Now featured" if new.get("featured") else "⭐ No longer featured")
