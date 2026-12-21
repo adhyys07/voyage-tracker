@@ -219,6 +219,50 @@ def save_state(state_dir: Path, items: dict[str, dict], seen: set[str]) -> None:
     })
 
 
+def update_price_history(state_dir: Path, items: dict[str, dict], previous: dict | None = None,
+                         dry_run: bool = False) -> dict:
+    path = state_dir / "price_history.json"
+    history = read_json(path, {})
+    if previous and not history:
+        record_prices(history, previous.get("items", {}), previous.get("updated_at") or utc_now_iso())
+    record_prices(history, items, utc_now_iso())
+    if not dry_run:
+        write_json(path, history)
+    return history
+
+
+def record_prices(history: dict, items: dict[str, dict], observed_at: str) -> None:
+    for key, item in items.items():
+        for entry in item.get("regions") or []:
+            region = entry.get("region")
+            coins = region_price(item, region) if region else None
+            if coins is None:
+                continue
+            points = history.setdefault(key, {}).setdefault(region, [])
+            if not points or points[-1]["coins"] != coins:
+                points.append({"at": observed_at, "coins": coins})
+
+
+def price_history_text(points: list[dict], limit: int = 5) -> str:
+    return "\n".join(
+        f"• {slack_date(point['at']) or esc(point['at'])} — *{point['coins']} coins*"
+        for point in points[-limit:]
+    )
+
+
+def show_price_history(cfg: dict, item_id: str) -> int:
+    history = read_json(cfg["state_dir"] / "price_history.json", {})
+    regions = history.get(item_id)
+    if not regions:
+        print(f"No price history recorded for item {item_id}.")
+        return 1
+    for region, points in sorted(regions.items()):
+        print(region_label(region))
+        for point in points:
+            print(f"  {point['at']}  {point['coins']} coins")
+    return 0
+
+
 def esc(text) -> str:
     return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -489,7 +533,8 @@ def item_changes(old: dict, new: dict, home: str) -> list[str]:
             closed.append(region_label(region))
         else:
             diff = after - before
-            entry = f"{region_label(region)} {before} → *{after}* ({'+' if diff > 0 else '−'}{abs(diff)})"
+            percent = f", {abs(diff) / before * 100:.1f}%" if before > 0 else ""
+            entry = f"{region_label(region)} {before} → *{after}* ({'+' if diff > 0 else '−'}{abs(diff)}{percent})"
             (up if diff > 0 else down).append(entry)
     if down:
         lines.append("📉 Cheaper: " + " · ".join(down))
@@ -536,10 +581,13 @@ def item_changes(old: dict, new: dict, home: str) -> list[str]:
 PING_WORTHY_CHANGES = ("🏷️ Sale started", "🏷️ Sale changed")
 
 def changes_messages(changed: list[tuple[dict, list[str]]], removed: list[dict], home: str,
-                     ping: str = "") -> list[dict]:
+                     ping: str = "", history: dict | None = None) -> list[dict]:
     sections: list[tuple[dict, bool]] = []
     for item, lines in changed:
         text = item_link(item) + "\n" + "\n".join(lines)
+        points = (history or {}).get(str(item["id"]), {}).get(home, [])
+        if len(points) > 1 and any(line.startswith(("📉 Cheaper:", "📈 Pricier:")) for line in lines):
+            text += f"\n*{region_label(home)} price history*\n{price_history_text(points)}"
         important = any(line.startswith(PING_WORTHY_CHANGES) for line in lines)
         sections.append(({"type": "section", "text": {"type": "mrkdwn", "text": truncate(text, 2900)}}, important))
     for item in removed:
@@ -711,9 +759,10 @@ def run(cfg: dict, dry_run: bool) -> int:
     state = load_state(cfg["state_dir"])
 
     if state is None:
-        log(f"First run: saved {len(items)} items as the baseline, nothing posted")
+        log(f"First run: {len(items)} items as the baseline, nothing posted")
         if not dry_run:
             save_state(cfg["state_dir"], current, set(current))
+            update_price_history(cfg["state_dir"], current)
         return 0
 
     previous: dict[str, dict] = state.get("items", {})
@@ -725,6 +774,8 @@ def run(cfg: dict, dry_run: bool) -> int:
     if len(removed_ids) > max(5, len(previous) // 2):
         log(f"{len(removed_ids)} of {len(previous)} items missing at once; treating as an API glitch")
         return 1
+
+    history = update_price_history(cfg["state_dir"], current, state, dry_run)
 
     send_sale_reminders(cfg, previous, current, dry_run)
 
@@ -746,7 +797,7 @@ def run(cfg: dict, dry_run: bool) -> int:
     log(f"{len(new_ids)} new, {len(changed)} changed, {len(removed_ids)} removed")
     new_items = [current[k] for k in new_ids]
     ping = cfg.get("ping", "")
-    change_msgs = changes_messages(changed, removed, region) if (changed or removed) else []
+    change_msgs = changes_messages(changed, removed, region, ping, history) if (changed or removed) else []
 
     if dry_run:
         for i in new_items:
@@ -768,7 +819,7 @@ def run(cfg: dict, dry_run: bool) -> int:
             time.sleep(1.1)
         rest = new_items[MAX_ITEM_MESSAGES:]
         if rest:
-            post_slack(cfg["webhook"], summary_message(rest, region), ping)
+            post_slack(cfg["webhook"], with_ping(summary_message(rest, region), ping))
             posted_new |= {str(i["id"]) for i in rest}
             time.sleep(1.1)
         for m in change_msgs:
@@ -816,9 +867,12 @@ def main() -> int:
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--dry-run", action="store_true", help="print what would be posted; change nothing")
     group.add_argument("--test", action="store_true", help="post one sample item to Slack and exit")
+    group.add_argument("--history", metavar="ITEM_ID", help="show recorded prices for an item")
     args = parser.parse_args()
 
     cfg = config()
+    if args.history is not None:
+        return show_price_history(cfg, args.history)
     if args.test:
         try:
             return send_test(cfg)
