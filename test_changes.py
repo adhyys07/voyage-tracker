@@ -159,7 +159,7 @@ def build_scenario(live: list[dict], home: str):
 
 def make_cfg(webhook: str, state_dir: Path) -> dict:
     cfg = vt.config()
-    cfg.update(webhook=webhook, state_dir=state_dir, alert_changes=True, sale_reminder_hours=0)
+    cfg.update(webhook=webhook, state_dir=state_dir, alert_changes=True, sale_reminder_hours=0, ping="")
     return cfg
 
 
